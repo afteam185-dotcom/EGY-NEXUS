@@ -9,7 +9,11 @@ function makeLesson(name) {
 }
 
 function makeUnit(name, lessons = []) {
-  return { id: makeId(), name, lessons: lessons.map(makeLesson) };
+  return {
+    id: makeId(),
+    name,
+    lessons: lessons.map(lesson => typeof lesson === 'string' ? makeLesson(lesson) : lesson),
+  };
 }
 
 function makeSubject(name, units = []) {
@@ -82,32 +86,46 @@ function assertTree(tree) {
   }
 }
 
-function locate(tree, id) {
-  const collections = [
-    ['grade', tree.grades],
-    ...tree.grades.flatMap(grade => [
-      ['term', grade.terms],
-      ...grade.terms.flatMap(term => [
-        ['sharedSubject', term.sharedSubjects],
-        ['track', term.tracks],
-        ...term.tracks.flatMap(track => [['trackSubject', track.subjects]]),
-        ...term.sharedSubjects.flatMap(subject => [
-          ['unit', subject.units],
-          ...subject.units.map(unit => ['lesson', unit.lessons]),
-        ]),
-        ...term.tracks.flatMap(track => track.subjects.flatMap(subject => [
-          ['unit', subject.units],
-          ...subject.units.map(unit => ['lesson', unit.lessons]),
-        ])),
-      ]),
-    ]),
-  ];
-
-  for (const [kind, collection] of collections) {
-    const index = collection.findIndex(item => item.id === id);
-    if (index !== -1) return { item: collection[index], kind, collection, index };
+function migrateLessonNames(tree) {
+  let changed = false;
+  for (const grade of tree.grades) {
+    for (const term of grade.terms) {
+      const subjects = [...term.sharedSubjects, ...term.tracks.flatMap(track => track.subjects)];
+      for (const subject of subjects) {
+        for (const unit of subject.units) {
+          for (const lesson of unit.lessons) {
+            if (typeof lesson.name === 'object' && typeof lesson.name?.name === 'string') {
+              lesson.name = lesson.name.name;
+              changed = true;
+            }
+          }
+        }
+      }
+    }
   }
-  return null;
+  return changed;
+}
+
+function locate(tree, id) {
+  function search(collection, kind) {
+    for (let index = 0; index < collection.length; index += 1) {
+      const item = collection[index];
+      if (item.id === id) return { item, kind, collection, index };
+
+      let childCollections = [];
+      if (kind === 'grade') childCollections = [['term', item.terms]];
+      if (kind === 'term') childCollections = [['sharedSubject', item.sharedSubjects], ['track', item.tracks]];
+      if (kind === 'track') childCollections = [['trackSubject', item.subjects]];
+      if (['sharedSubject', 'trackSubject'].includes(kind)) childCollections = [['unit', item.units]];
+      if (kind === 'unit') childCollections = [['lesson', item.lessons]];
+      for (const [childKind, children] of childCollections) {
+        const found = search(children, childKind);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+  return search(tree.grades, 'grade');
 }
 
 function countDescendants(item, kind) {
@@ -121,7 +139,7 @@ function countDescendants(item, kind) {
   if (kind === 'track') {
     return item.subjects.reduce((sum, subject) => sum + 1 + countDescendants(subject, 'subject'), 0);
   }
-  if (kind === 'subject') {
+  if (kind === 'subject' || kind === 'sharedSubject' || kind === 'trackSubject') {
     return item.units.reduce((sum, unit) => sum + 1 + countDescendants(unit, 'unit'), 0);
   }
   if (kind === 'unit') return item.lessons.length;
@@ -158,6 +176,7 @@ export class AcademicTreeStore {
     try { tree = JSON.parse(raw); }
     catch { throw new Error('تعذّرت قراءة الشجرة المحفوظة. امسح بيانات المعاينة أو تواصل مع المسؤول.'); }
     assertTree(tree);
+    if (migrateLessonNames(tree)) this.save(tree);
     return tree;
   }
 

@@ -8,69 +8,41 @@
     <link rel="icon" href="/LOGO.jpeg" type="image/jpeg">
     <link rel="apple-touch-icon" href="/icons/pwa-180.png">
     <link rel="manifest" href="/manifest.webmanifest">
-    <link rel="stylesheet" href="/styles.css">
+    <link rel="stylesheet" href="/portal-assets/login.css">
     <title>EGY Nexus | منصتك التعليمية</title>
   </head>
-  <body>
-    <div class="app-shell">
-      <aside class="sidebar" id="sidebar">
-        <a class="brand" href="#home" aria-label="EGY Nexus الرئيسية">
-          <img src="/LOGO.jpeg" alt="شعار EGY Nexus">
-          <span><b>EGY <i>NEXUS</i></b><small>بوابتك إلى المعرفة</small></span>
-        </a>
-        <div class="sidebar-label">مساحة التعلّم</div>
-        <nav class="navigation" aria-label="التنقل الرئيسي">
-          <button class="nav-link active" data-page="home"><span>⌂</span>الرئيسية</button>
-          <button class="nav-link" data-page="history"><span>𓂀</span>تاريخ بلدك</button>
-          <button class="nav-link" data-page="questions"><span>✳</span>الأسئلة المفتوحة</button>
-          <button class="nav-link" data-page="bank"><span>▤</span>بنك الأسئلة</button>
-          <button class="nav-link" data-page="schedule"><span>▦</span>جدولي الذكي</button>
-          <button class="nav-link" data-page="lab"><span>⌘</span>مختبر الأكواد</button>
-          <div class="sidebar-label admin-label">الإدارة والتقارير · معاينة</div>
-          <button class="nav-link" data-page="admin"><span>♧</span>الشجرة الأكاديمية</button>
-          <button class="nav-link" data-page="enroll"><span>＋</span>إضافة الطلاب</button>
-        </nav>
-        <div class="sidebar-bottom">
-          <div class="secure-note"><span class="secure-icon">◈</span><span><b>خصوصيتك أولويتنا</b><small>تُدار الصلاحيات عبر الخادم</small></span></div>
-          <button class="profile-button" id="loginButton"><span class="avatar">ط</span><span><b>مساحة استكشافية</b><small>تسجيل الدخول الآمن</small></span><span class="profile-arrow">↗</span></button>
+  <body class="login-page">
+    <main class="login-shell">
+      <a class="login-brand" href="/" aria-label="EGY Nexus">
+        <img src="/LOGO.jpeg" alt="شعار EGY Nexus">
+        <span><b>EGY <i>NEXUS</i></b><small>منصتك التعليمية المصرية</small></span>
+      </a>
+      <div class="login-tools"><button class="icon-button" id="themeToggle" aria-label="تبديل الوضع اللوني">☾</button><button class="install-button" id="installButton" hidden>تثبيت التطبيق</button></div>
+      <section class="login-panel">
+        <div class="login-copy">
+          <span class="eyebrow">بوابتك إلى المعرفة</span>
+          <h1>مساحة تعليمية<br>تليق بطموحك</h1>
+          <p>تعلّم، جرّب، وتقدّم. سجّل الدخول للوصول إلى واجهتك المخصصة.</p>
+          <div class="login-trust"><span>◈</span> صلاحياتك وبياناتك تُدار بأمان عبر الخادم</div>
         </div>
-      </aside>
-
-      <main class="main-area">
-        <header class="topbar">
-          <button class="mobile-menu icon-button" id="menuButton" aria-label="فتح القائمة">☰</button>
-          <div class="breadcrumb"><span>EGY Nexus</span><b>/</b><strong id="pageTitle">الرئيسية</strong></div>
-          <div class="top-actions">
-            <span class="preview-pill"><span></span>معاينة المنصة</span>
-            <button class="icon-button theme-toggle" id="themeToggle" aria-label="تبديل الوضع اللوني">☾</button>
-            <button class="install-button" id="installButton" hidden><span>↓</span> تثبيت التطبيق</button>
-          </div>
-        </header>
-
-        <section class="page-content" id="pageContent" aria-live="polite"></section>
-        <footer class="footer"><span>© 2026 EGY Nexus</span><span>تعليم مصري، آفاق بلا حدود <b>✦</b></span></footer>
-      </main>
-      <div class="sidebar-scrim" id="sidebarScrim"></div>
-    </div>
-    <dialog class="login-dialog" id="loginDialog">
-      <button class="dialog-close icon-button" id="closeLogin" aria-label="إغلاق">×</button>
-      <div class="login-art"></div>
-      <div class="login-content">
-        <img class="login-logo" src="/LOGO.jpeg" alt="شعار EGY Nexus">
-        <span class="eyebrow">مرحباً بعودتك</span>
-        <h2>معرفتك تبدأ من هنا</h2>
-        <p>سجّل دخولك إلى مساحتك التعليمية الآمنة.</p>
-        <form id="loginForm">
-          <label for="loginId">رقم الدخول</label>
-          <input id="loginId" name="loginId" autocomplete="username" inputmode="numeric" placeholder="أدخل رقم الدخول" required>
-          <label for="loginPassword">كلمة المرور</label>
-          <div class="password-field"><input id="loginPassword" name="password" type="password" autocomplete="current-password" placeholder="أدخل كلمة المرور" required><button type="button" id="togglePassword" aria-label="إظهار كلمة المرور">◉</button></div>
-          <button class="primary-button login-submit" type="submit">تسجيل الدخول <span>←</span></button>
-          <p class="form-message" id="loginMessage" role="status"></p>
-        </form>
-        <small class="login-footnote">لن تُحفظ بيانات الدخول في هذا المتصفح.</small>
-      </div>
-    </dialog>
-    <script type="module" src="/app.js"></script>
+        <div class="login-form-panel">
+          <img class="login-logo" src="/LOGO.jpeg" alt="شعار EGY Nexus">
+          <span class="eyebrow">مرحباً بعودتك</span>
+          <h2>تسجيل الدخول</h2>
+          <p>أدخل بيانات حسابك، وسنوجّهك إلى مساحة دورك.</p>
+          <form id="loginForm">
+            <label for="loginId">رقم الدخول</label>
+            <input id="loginId" name="loginId" autocomplete="username" inputmode="numeric" placeholder="أدخل رقم الدخول" required>
+            <label for="loginPassword">كلمة المرور</label>
+            <div class="password-field"><input id="loginPassword" name="password" type="password" autocomplete="current-password" placeholder="أدخل كلمة المرور" required><button type="button" id="togglePassword" aria-label="إظهار كلمة المرور">◉</button></div>
+            <button class="login-submit" type="submit">تسجيل الدخول <span>←</span></button>
+            <p class="form-message" id="loginMessage" role="status"></p>
+          </form>
+          <small class="login-footnote">لا تُخزَّن بيانات الدخول في هذا المتصفح.</small>
+        </div>
+      </section>
+      <footer>© 2026 EGY Nexus <span>تعليم مصري، آفاق بلا حدود ✦</span></footer>
+    </main>
+    <script type="module" src="/portal-assets/login.js"></script>
   </body>
 </html>

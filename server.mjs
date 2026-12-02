@@ -1,7 +1,30 @@
 import { createServer } from 'node:http';
+import { randomUUID } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { loadEnvironmentFile } from './environment.mjs';
+import {
+  getAuthenticatedSession,
+  getFirebaseServices,
+  getFirebaseWebApiKey,
+  isMinistryPassword,
+  loginEmail,
+  SESSION_COOKIE_NAME,
+  SESSION_DURATION_MS,
+  serviceError,
+} from './firebase-service.mjs';
+import {
+  decryptCredential,
+  encryptCredential,
+  hashSecret,
+  MINISTRY_CREDENTIAL_CHALLENGE_MS,
+  newMinistryCredentials,
+  newTrustedDeviceToken,
+  requestCookie,
+  TRUSTED_DEVICE_COOKIE_MAX_AGE,
+  TRUSTED_DEVICE_COOKIE_NAME,
+} from './ministry-security.mjs';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
 const rootPath = resolve(root);
@@ -21,25 +44,7 @@ const contentTypes = {
   '.svg': 'image/svg+xml',
 };
 
-async function loadEnvironmentFile() {
-  let contents;
-  try { contents = await readFile(resolve(rootPath, '.env'), 'utf8'); }
-  catch (error) {
-    if (error.code === 'ENOENT') return;
-    throw error;
-  }
-  for (const line of contents.split(/\r?\n/)) {
-    const match = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
-    if (!match || match[1] in process.env) continue;
-    let value = match[2];
-    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
-      value = value.slice(1, -1);
-    }
-    process.env[match[1]] = value;
-  }
-}
-
-await loadEnvironmentFile();
+await loadEnvironmentFile(resolve(rootPath, '.env'));
 const port = Number(process.env.PORT || 4173);
 
 function sendJson(response, status, payload) {
@@ -81,11 +86,22 @@ async function readJson(request) {
   catch { throw Object.assign(new Error('صيغة البيانات غير صحيحة.'), { status: 400 }); }
 }
 
-async function getAuthenticatedSession() {
-  // SECURITY: integrate a server-side identity provider and database-backed session-version
-  // check here. Until that is implemented, protected endpoints intentionally fail closed.
-  return null;
-}
+const portalRoutes = new Map([
+  ['/ministry', { role: 'ministry', file: '/portals/ministry/index.html' }],
+  ['/governorate', { role: 'governorate_supervisor', file: '/portals/governorate/index.html' }],
+  ['/directorate', { role: 'directorate_admin', file: '/portals/directorate/index.html' }],
+  ['/school', { role: 'school_supervisor', file: '/portals/school/index.html' }],
+  ['/student', { role: 'student', file: '/portals/student/index.html' }],
+]);
+
+const protectedApiRoles = [
+  ['/api/ministry/', 'ministry'],
+  ['/api/governorate/', 'governorate_supervisor'],
+  ['/api/directorate/', 'directorate_admin'],
+  ['/api/school/', 'school_supervisor'],
+  ['/api/student/', 'student'],
+];
+const portalRoutesRoleSet = new Set([...portalRoutes.values()].map(({ role }) => role));
 
 async function getTeacherModelAnswer(session, questionId) {
   // SECURITY: load this only from the curriculum database, scoped to the teacher/student's
@@ -122,22 +138,591 @@ async function callAi(messages, { temperature = 0.3, maxTokens = 900 } = {}) {
   return answer;
 }
 
+function writeSessionCookie(response, value, maxAge) {
+  response.setHeader('Set-Cookie', `${SESSION_COOKIE_NAME}=${value}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAge}`);
+}
+
+async function handleLogin(request, response) {
+  const body = await readJson(request);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return sendJson(response, 400, { error: 'صيغة بيانات الدخول غير صالحة.' });
+  }
+  const loginId = typeof body.loginId === 'string' ? body.loginId : '';
+  const password = typeof body.password === 'string' ? body.password : '';
+  if (!/^[0-9]{8,20}$/.test(loginId) || password.length < 8 || password.length > 128) {
+    return sendJson(response, 400, { error: 'بيانات الدخول غير صالحة.' });
+  }
+
+  const { auth, database } = getFirebaseServices();
+  const endpoint = new URL('https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword');
+  endpoint.searchParams.set('key', getFirebaseWebApiKey());
+  let upstream;
+  try {
+    upstream = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: loginEmail(loginId), password, returnSecureToken: true }),
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch (error) {
+    console.error('Firebase sign-in request failed:', error.name);
+    throw serviceError('تعذّر الاتصال بخدمة Firebase Authentication حالياً.', 502);
+  }
+  if (!upstream.ok) {
+    if (upstream.status >= 500) throw serviceError('خدمة Firebase Authentication غير متاحة حالياً.', 502);
+    return sendJson(response, upstream.status === 429 ? 429 : 401, {
+      error: upstream.status === 429 ? 'محاولات كثيرة. انتظر قليلاً ثم أعد المحاولة.' : 'رقم الدخول أو كلمة المرور غير صحيحة.',
+    });
+  }
+
+  let identity;
+  try { identity = await upstream.json(); }
+  catch { throw serviceError('أعادت Firebase Authentication استجابة غير صالحة.', 502); }
+  if (typeof identity.idToken !== 'string' || typeof identity.localId !== 'string') {
+    throw serviceError('بيانات جلسة Firebase Authentication غير مكتملة.', 502);
+  }
+
+  let token;
+  try { token = await auth.verifyIdToken(identity.idToken, true); }
+  catch (error) {
+    console.error('Firebase identity token verification failed:', error.code || error.name);
+    throw serviceError('تعذّر التحقق من الحساب على الخادم.');
+  }
+  if (token.uid !== identity.localId) {
+    throw serviceError('لم تتطابق هوية الحساب مع استجابة Firebase Authentication.', 502);
+  }
+  let profileSnapshot;
+  try { profileSnapshot = await database.ref(`users/${token.uid}`).get(); }
+  catch (error) {
+    console.error('Firebase user profile read failed:', error.code || error.name);
+    throw serviceError('تعذّرت قراءة صلاحيات الحساب من قاعدة البيانات.');
+  }
+  if (!profileSnapshot.exists()) {
+    return sendJson(response, 403, { error: 'الحساب غير مهيأ ضمن أدوار المنصة. تواصل مع مسؤول النظام.' });
+  }
+
+  const profile = profileSnapshot.val();
+  const isMinistry = profile.role === 'ministry';
+  if (profile.status !== 'active'
+    || profile.loginId !== loginId
+    || !portalRoutesRoleSet.has(profile.role)
+    || (isMinistry && (!/^[0-9]{20}$/.test(loginId) || !isMinistryPassword(password)))
+    || !Number.isSafeInteger(profile.sessionVersion)
+    || token.role !== profile.role
+    || token.sessionVersion !== profile.sessionVersion) {
+    return sendJson(response, 403, { error: 'الحساب أو إصدار الجلسة غير مهيأ للوصول. تواصل مع مسؤول النظام.' });
+  }
+
+  let sessionCookie;
+  try { sessionCookie = await auth.createSessionCookie(identity.idToken, { expiresIn: SESSION_DURATION_MS }); }
+  catch (error) {
+    console.error('Firebase session cookie creation failed:', error.code || error.name);
+    throw serviceError('تعذّر إنشاء جلسة آمنة حالياً.');
+  }
+  writeSessionCookie(response, sessionCookie, Math.floor(SESSION_DURATION_MS / 1000));
+  return sendJson(response, 200, { role: profile.role, displayName: profile.displayName || '' });
+}
+
 function safeText(value, maxLength) {
   return typeof value === 'string' && value.trim().length > 0 && value.length <= maxLength
     ? value.trim()
     : null;
 }
 
+function writeTrustedDeviceCookie(response, token) {
+  response.setHeader('Set-Cookie', `${TRUSTED_DEVICE_COOKIE_NAME}=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${TRUSTED_DEVICE_COOKIE_MAX_AGE}`);
+}
+
+async function requireRoleSession(request, response, expectedRole) {
+  const session = await getAuthenticatedSession(request);
+  if (!session) {
+    sendJson(response, 401, { error: 'يلزم تسجيل الدخول للوصول إلى هذه الخدمة.' });
+    return null;
+  }
+  if (session.role !== expectedRole) {
+    sendJson(response, 403, { error: 'ليس لديك صلاحية تنفيذ هذا الإجراء.' });
+    return null;
+  }
+  return session;
+}
+
+async function getTrustedDeviceFromCookie(request) {
+  const token = requestCookie(request, TRUSTED_DEVICE_COOKIE_NAME);
+  if (!token) return null;
+  const { database } = getFirebaseServices();
+  const tokenHash = hashSecret(token);
+  let tokenSnapshot;
+  try { tokenSnapshot = await database.ref(`trustedDeviceTokens/${tokenHash}`).get(); }
+  catch (error) {
+    console.error('Trusted-device token lookup failed:', error.code || error.name);
+    throw serviceError('تعذّر التحقق من الجهاز الموثوق.');
+  }
+  if (!tokenSnapshot.exists()) return null;
+  const tokenRecord = tokenSnapshot.val();
+  if (typeof tokenRecord.uid !== 'string' || typeof tokenRecord.deviceId !== 'string') return null;
+  let deviceSnapshot;
+  try { deviceSnapshot = await database.ref(`trustedDevices/${tokenRecord.uid}/${tokenRecord.deviceId}`).get(); }
+  catch (error) {
+    console.error('Trusted-device record lookup failed:', error.code || error.name);
+    throw serviceError('تعذّر قراءة سجل الجهاز الموثوق.');
+  }
+  if (!deviceSnapshot.exists() || deviceSnapshot.val().status !== 'active') return null;
+  return {
+    uid: tokenRecord.uid,
+    deviceId: tokenRecord.deviceId,
+    label: deviceSnapshot.val().label,
+  };
+}
+
+async function getTrustedDeviceForSession(request, session) {
+  const device = await getTrustedDeviceFromCookie(request);
+  return device?.uid === session.uid ? device : null;
+}
+
+async function handleTrustedDeviceStatus(request, response, session) {
+  const device = await getTrustedDeviceForSession(request, session);
+  return sendJson(response, 200, {
+    trusted: Boolean(device),
+    deviceLabel: device?.label || '',
+  });
+}
+
+async function handleTrustedDeviceEnrollment(request, response, session) {
+  const body = await readJson(request);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return sendJson(response, 400, { error: 'بيانات تسجيل الجهاز غير صالحة.' });
+  }
+  const code = typeof body.enrollmentCode === 'string' ? body.enrollmentCode.trim() : '';
+  if (!/^[A-Za-z0-9_-]{43}$/.test(code)) {
+    return sendJson(response, 400, { error: 'رمز تسجيل الجهاز غير صالح.' });
+  }
+  const { database } = getFirebaseServices();
+  const codeHash = hashSecret(code);
+  const enrollmentRef = database.ref(`trustedDeviceEnrollmentActive/${session.uid}`);
+  const now = Date.now();
+  let claimed;
+  try {
+    claimed = await enrollmentRef.transaction(current => {
+      if (!current || current.codeHash !== codeHash || current.used !== false || current.expiresAt <= now) return;
+      return { ...current, used: true, usedAt: now };
+    });
+  } catch (error) {
+    console.error('Trusted-device enrollment claim failed:', error.code || error.name);
+    throw serviceError('تعذّر اعتماد رمز تسجيل الجهاز.');
+  }
+  if (!claimed.committed) return sendJson(response, 400, { error: 'رمز التسجيل غير صالح أو منتهي أو سبق استخدامه.' });
+  const enrollment = claimed.snapshot.val();
+  const label = safeText(enrollment?.deviceLabel, 64);
+  if (!label || /[\u0000-\u001f]/.test(label)) {
+    return sendJson(response, 400, { error: 'اسم الجهاز غير صالح في سجل التسجيل.' });
+  }
+
+  const token = newTrustedDeviceToken();
+  const deviceId = randomUUID();
+  const tokenHash = hashSecret(token);
+  try {
+    await database.ref().update({
+      [`trustedDevices/${session.uid}/${deviceId}`]: {
+        label,
+        status: 'active',
+        tokenHash,
+        createdAt: now,
+        lastUsedAt: now,
+      },
+      [`trustedDeviceTokens/${tokenHash}`]: { uid: session.uid, deviceId },
+    });
+  } catch (error) {
+    console.error('Trusted-device record creation failed:', error.code || error.name);
+    throw serviceError('استهلك رمز التسجيل، لكن تعذّر حفظ الجهاز. اطلب رمزاً جديداً من مسؤول الخادم.');
+  }
+  writeTrustedDeviceCookie(response, token);
+  return sendJson(response, 200, { trusted: true });
+}
+
+async function clearActiveCredentialChallenge(activeRef, challengeId) {
+  const result = await activeRef.transaction(current => current?.challengeId === challengeId ? null : undefined);
+  return result.committed;
+}
+
+async function handleCredentialChangeStatus(request, response) {
+  const device = await getTrustedDeviceFromCookie(request);
+  if (!device) return sendJson(response, 403, { error: 'حالة تغيير البيانات متاحة من الجهاز الموثوق فقط.' });
+  const { database } = getFirebaseServices();
+  try {
+    const active = (await database.ref(`credentialChangeActive/${device.uid}`).get()).val();
+    if (!active?.challengeId) return sendJson(response, 200, { active: false });
+    const [challengeSnapshot, profileSnapshot] = await Promise.all([
+      database.ref(`credentialChanges/${device.uid}/${active.challengeId}`).get(),
+      database.ref(`users/${device.uid}`).get(),
+    ]);
+    const challenge = challengeSnapshot.val();
+    const profile = profileSnapshot.val();
+    if (!challenge || challenge.trustedDeviceId !== device.deviceId || !profile || profile.role !== 'ministry') {
+      return sendJson(response, 200, { active: false });
+    }
+    return sendJson(response, 200, {
+      active: ['pending', 'processing'].includes(challenge.status),
+      challengeId: active.challengeId,
+      status: challenge.status,
+      expiresAt: challenge.expiresAt,
+      alreadyChanged: profile.loginId === challenge.newLoginId
+        && profile.sessionVersion === challenge.sessionVersion + 1,
+    });
+  } catch (error) {
+    console.error('Credential challenge status read failed:', error.code || error.name);
+    throw serviceError('تعذّر استعادة حالة تغيير بيانات الوزارة.');
+  }
+}
+
+async function handleCredentialChangeCancel(request, response) {
+  const body = await readJson(request);
+  if (!body || typeof body !== 'object' || Array.isArray(body)
+    || typeof body.challengeId !== 'string'
+    || !/^[0-9a-f-]{36}$/i.test(body.challengeId)) {
+    return sendJson(response, 400, { error: 'معرّف التحدي غير صالح.' });
+  }
+  const device = await getTrustedDeviceFromCookie(request);
+  if (!device) return sendJson(response, 403, { error: 'إلغاء التحدي متاح من الجهاز الموثوق فقط.' });
+  const { database } = getFirebaseServices();
+  const activeRef = database.ref(`credentialChangeActive/${device.uid}`);
+  const challengeRef = database.ref(`credentialChanges/${device.uid}/${body.challengeId}`);
+  let challenge;
+  try {
+    const [activeSnapshot, challengeSnapshot] = await Promise.all([activeRef.get(), challengeRef.get()]);
+    if (activeSnapshot.val()?.challengeId !== body.challengeId || !challengeSnapshot.exists()) {
+      return sendJson(response, 404, { error: 'تحدي التغيير غير موجود.' });
+    }
+    challenge = challengeSnapshot.val();
+    if (challenge.trustedDeviceId !== device.deviceId) {
+      return sendJson(response, 403, { error: 'هذا التحدي مرتبط بجهاز موثوق آخر.' });
+    }
+    if (challenge.status === 'processing') {
+      return sendJson(response, 409, { error: 'بدأ اعتماد التغيير بالفعل ولا يمكن إلغاؤه. استكمل التأكيد من الجهاز الموثوق.' });
+    }
+    if (challenge.status === 'cancelled') {
+      await clearActiveCredentialChallenge(activeRef, body.challengeId);
+      return sendJson(response, 200, { cancelled: true });
+    }
+    if (challenge.status !== 'pending') return sendJson(response, 409, { error: 'حالة التحدي لا تسمح بإلغائه.' });
+
+    const cancellation = await challengeRef.transaction(current => {
+      if (current?.status !== 'pending' || current.trustedDeviceId !== device.deviceId) return;
+      return {
+        ...current,
+        status: 'cancelled',
+        encryptedPassword: null,
+        passwordIv: null,
+        passwordTag: null,
+        cancelledAt: Date.now(),
+      };
+    });
+    if (!cancellation.committed) return sendJson(response, 409, { error: 'بدأ اعتماد التغيير بالتزامن؛ لا يمكن إلغاؤه الآن.' });
+    await clearActiveCredentialChallenge(activeRef, body.challengeId);
+  } catch (error) {
+    console.error('Credential challenge cancellation failed:', error.code || error.name);
+    throw serviceError('تعذّر إلغاء تحدي بيانات الوزارة.');
+  }
+  return sendJson(response, 200, { cancelled: true });
+}
+
+async function findAvailableMinistryCredentials(auth, currentUid, currentLoginId) {
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const credentials = newMinistryCredentials();
+    if (credentials.loginId === currentLoginId) continue;
+    try {
+      const existing = await auth.getUserByEmail(loginEmail(credentials.loginId));
+      if (existing.uid !== currentUid) continue;
+      return credentials;
+    } catch (error) {
+      if (error.code === 'auth/user-not-found') return credentials;
+      console.error('Ministry Login ID availability check failed:', error.code || error.name);
+      throw serviceError('تعذّر التحقق من توافر Login ID الجديد.');
+    }
+  }
+  throw serviceError('تعذّر توليد Login ID متاح. حاول بدء الإجراء مرة أخرى.');
+}
+
+async function handleCredentialChangeStart(request, response, session) {
+  if (!/^[0-9]{20}$/.test(session.loginId)) {
+    return sendJson(response, 403, { error: 'ملف حساب الوزارة لا يطابق صيغة Login ID المطلوبة.' });
+  }
+  const device = await getTrustedDeviceForSession(request, session);
+  if (!device) return sendJson(response, 403, { error: 'لا يمكن تغيير بيانات الوزارة إلا من جهاز موثوق.' });
+
+  const { auth, database } = getFirebaseServices();
+  const activeRef = database.ref(`credentialChangeActive/${session.uid}`);
+  const now = Date.now();
+  let previous;
+  try { previous = (await activeRef.get()).val(); }
+  catch (error) {
+    console.error('Credential challenge lookup failed:', error.code || error.name);
+    throw serviceError('تعذّر التحقق من تحديات تغيير بيانات الوزارة.');
+  }
+  if (previous?.status === 'processing' || previous?.expiresAt > now) {
+    return sendJson(response, 409, { error: 'يوجد إجراء تغيير نشط بالفعل. أكمله أو انتظر انتهاء صلاحيته.' });
+  }
+  if (previous?.challengeId) {
+    await database.ref(`credentialChanges/${session.uid}/${previous.challengeId}`).remove();
+  }
+
+  const credentials = await findAvailableMinistryCredentials(auth, session.uid, session.loginId);
+  const encrypted = encryptCredential(credentials.password);
+  const challengeId = randomUUID();
+  const expiresAt = now + MINISTRY_CREDENTIAL_CHALLENGE_MS;
+  const activeClaim = await activeRef.transaction(current => {
+    if (current?.status === 'processing' || current?.expiresAt > Date.now()) return;
+    return { challengeId, expiresAt, status: 'pending' };
+  });
+  if (!activeClaim.committed) {
+    return sendJson(response, 409, { error: 'بدأ إجراء تغيير آخر بالتزامن. أعد المحاولة بعد انتهائه.' });
+  }
+
+  try {
+    await database.ref(`credentialChanges/${session.uid}/${challengeId}`).set({
+      status: 'pending',
+      trustedDeviceId: device.deviceId,
+      oldLoginId: session.loginId,
+      newLoginId: credentials.loginId,
+      sessionVersion: session.sessionVersion,
+      ...encrypted,
+      createdAt: now,
+      expiresAt,
+    });
+  } catch (error) {
+    await activeRef.transaction(current => current?.challengeId === challengeId ? null : undefined);
+    console.error('Credential challenge storage failed:', error.code || error.name);
+    throw serviceError('تعذّر حفظ تحدي التغيير المشفّر.');
+  }
+
+  return sendJson(response, 200, {
+    deviceTrusted: true,
+    challengeId,
+    loginId: credentials.loginId,
+    password: credentials.password,
+    expiresAt,
+  });
+}
+
+async function handleCredentialChangeConfirm(request, response) {
+  const body = await readJson(request);
+  if (!body || typeof body !== 'object' || Array.isArray(body)
+    || typeof body.challengeId !== 'string'
+    || !/^[0-9a-f-]{36}$/i.test(body.challengeId)
+    || body.loginCopied !== true
+    || body.passwordCopied !== true) {
+    return sendJson(response, 400, { error: 'تأكيد نسخ Login ID وكلمة المرور مطلوب لإكمال التغيير.' });
+  }
+
+  const device = await getTrustedDeviceFromCookie(request);
+  if (!device) return sendJson(response, 403, { error: 'تأكيد التغيير متاح من الجهاز الموثوق فقط.' });
+  const session = await getAuthenticatedSession(request);
+  if (session && (session.role !== 'ministry' || session.uid !== device.uid)) {
+    return sendJson(response, 403, { error: 'الجلسة الحالية لا تطابق حساب الوزارة المرتبط بهذا الجهاز.' });
+  }
+
+  const { auth, database } = getFirebaseServices();
+  const uid = device.uid;
+  const challengeRef = database.ref(`credentialChanges/${uid}/${body.challengeId}`);
+  const activeRef = database.ref(`credentialChangeActive/${uid}`);
+  const profileRef = database.ref(`users/${uid}`);
+  let challenge;
+  let profile;
+  let active;
+  try {
+    const [challengeSnapshot, profileSnapshot, activeSnapshot] = await Promise.all([
+      challengeRef.get(),
+      profileRef.get(),
+      activeRef.get(),
+    ]);
+    challenge = challengeSnapshot.val();
+    profile = profileSnapshot.val();
+    active = activeSnapshot.val();
+  } catch (error) {
+    console.error('Credential change state read failed:', error.code || error.name);
+    throw serviceError('تعذّر قراءة حالة إجراء تغيير البيانات.');
+  }
+  if (!challenge || challenge.trustedDeviceId !== device.deviceId
+    || !profile || profile.role !== 'ministry' || profile.status !== 'active') {
+    return sendJson(response, 410, { error: 'تحدي التغيير غير صالح أو منتهي الصلاحية.' });
+  }
+  if (challenge.status === 'completed') {
+    if (profile.loginId !== challenge.newLoginId || profile.sessionVersion !== challenge.sessionVersion + 1) {
+      return sendJson(response, 409, { error: 'حالة الحساب لا تطابق نتيجة التغيير المسجلة.' });
+    }
+    await clearActiveCredentialChallenge(activeRef, body.challengeId);
+    writeSessionCookie(response, '', 0);
+    return sendJson(response, 200, {
+      sessionVersionUpdated: true,
+      remoteSessionsRevoked: true,
+      firebaseRefreshTokensRevoked: challenge.firebaseRefreshTokensRevoked === true,
+    });
+  }
+  if (!['pending', 'processing'].includes(challenge.status)
+    || active?.challengeId !== body.challengeId
+    || (challenge.status === 'pending' && challenge.expiresAt <= Date.now())) {
+    return sendJson(response, 409, { error: 'تحدي التغيير غير نشط.' });
+  }
+
+  const nextVersion = challenge.sessionVersion + 1;
+  if (!Number.isSafeInteger(nextVersion)
+    || !/^[0-9]{20}$/.test(challenge.newLoginId)
+    || !/^[0-9]{20}$/.test(challenge.oldLoginId)) {
+    return sendJson(response, 409, { error: 'بيانات تحدي التغيير غير صالحة.' });
+  }
+
+  const profileAlreadyChanged = profile.sessionVersion === nextVersion
+    && profile.loginId === challenge.newLoginId;
+  if (!profileAlreadyChanged
+    && (profile.sessionVersion !== challenge.sessionVersion || profile.loginId !== challenge.oldLoginId)) {
+    return sendJson(response, 409, { error: 'تغيّرت بيانات الحساب منذ بدء الإجراء. ابدأ تحدياً جديداً.' });
+  }
+
+  let firebaseRefreshTokensRevoked = true;
+  try {
+    if (challenge.status === 'pending') {
+      const processingClaim = await challengeRef.transaction(current => {
+        if (current?.status !== 'pending' || current.expiresAt <= Date.now()) return;
+        return { ...current, status: 'processing', processingAt: Date.now() };
+      });
+      if (!processingClaim.committed) {
+        return sendJson(response, 409, { error: 'انتهت صلاحية التحدي أو بدأ اعتماده بالتزامن.' });
+      }
+      challenge = processingClaim.snapshot.val();
+      const lockClaim = await activeRef.transaction(current => {
+        if (current?.challengeId !== body.challengeId) return;
+        return { ...current, status: 'processing' };
+      });
+      if (!lockClaim.committed) {
+        return sendJson(response, 409, { error: 'لم يعد تحدي التغيير نشطاً.' });
+      }
+    }
+
+    if (!profileAlreadyChanged) {
+      const password = decryptCredential(challenge);
+      const nextEmail = loginEmail(challenge.newLoginId);
+      try {
+        const existing = await auth.getUserByEmail(nextEmail);
+        if (existing.uid !== uid) return sendJson(response, 409, { error: 'Login ID الجديد لم يعد متاحاً.' });
+      } catch (error) {
+        if (error.code !== 'auth/user-not-found') throw error;
+      }
+
+      await auth.updateUser(uid, { email: nextEmail, password });
+      await auth.setCustomUserClaims(uid, { role: 'ministry', sessionVersion: nextVersion });
+
+      const transaction = await profileRef.transaction(current => {
+        if (!current || current.role !== 'ministry' || current.status !== 'active') return;
+        if (current.sessionVersion === challenge.sessionVersion && current.loginId === challenge.oldLoginId) {
+          return {
+            ...current,
+            loginId: challenge.newLoginId,
+            sessionVersion: nextVersion,
+            credentialsUpdatedAt: new Date().toISOString(),
+          };
+        }
+        if (current.sessionVersion === nextVersion && current.loginId === challenge.newLoginId) return current;
+      });
+      if (!transaction.committed
+        || transaction.snapshot.val()?.sessionVersion !== nextVersion
+        || transaction.snapshot.val()?.loginId !== challenge.newLoginId) {
+        return sendJson(response, 409, { error: 'تغيّر ملف الحساب بالتزامن؛ لم يُعتمد التحديث في قاعدة البيانات.' });
+      }
+    }
+
+    try { await auth.revokeRefreshTokens(uid); }
+    catch (error) {
+      firebaseRefreshTokensRevoked = false;
+      console.error('Firebase refresh-token revocation failed after session-version update:', error.code || error.name);
+    }
+    await challengeRef.update({
+      status: 'completed',
+      encryptedPassword: null,
+      passwordIv: null,
+      passwordTag: null,
+      firebaseRefreshTokensRevoked,
+      completedAt: Date.now(),
+    });
+    await clearActiveCredentialChallenge(activeRef, body.challengeId);
+  } catch (error) {
+    console.error('Ministry credential update failed:', error.code || error.name);
+    if (error.status) throw error;
+    throw serviceError('تعذّر إكمال التغيير. بقي التحدي متاحاً لإعادة المحاولة من الجهاز الموثوق.');
+  }
+
+  writeSessionCookie(response, '', 0);
+  return sendJson(response, 200, {
+    sessionVersionUpdated: true,
+    remoteSessionsRevoked: true,
+    firebaseRefreshTokensRevoked,
+  });
+}
+
 async function handleApi(request, response, pathname) {
   if (pathname === '/api/health' && request.method === 'GET') {
-    return sendJson(response, 200, { status: 'ok', auth: 'not-configured', ai: Boolean(process.env.EGY_NEXUS_API_KEY) });
+    const firebaseConfigured = Boolean(
+      process.env.EGY_NEXUS_FIREBASE_PROJECT_ID
+      && process.env.EGY_NEXUS_FIREBASE_DATABASE_URL
+      && process.env.EGY_NEXUS_FIREBASE_WEB_API_KEY,
+    );
+    return sendJson(response, 200, {
+      status: 'ok',
+      auth: firebaseConfigured ? 'environment-configured' : 'not-configured',
+      ai: Boolean(process.env.EGY_NEXUS_API_KEY),
+    });
   }
   if (!consumeRateLimit(request)) {
     response.setHeader('Retry-After', '60');
     return sendJson(response, 429, { error: 'تجاوزت حد الطلبات. انتظر قليلاً ثم أعد المحاولة.' });
   }
   if (pathname === '/api/auth/login' && request.method === 'POST') {
-    return sendJson(response, 503, { error: 'تسجيل الدخول غير متاح قبل ربط مزوّد الهوية وقاعدة بيانات المستخدمين الآمنين.' });
+    return handleLogin(request, response);
+  }
+
+  if (pathname === '/api/auth/session' && request.method === 'GET') {
+    const session = await getAuthenticatedSession(request);
+    if (!session) return sendJson(response, 401, { error: 'يلزم تسجيل الدخول للوصول إلى هذه الجلسة.' });
+    return sendJson(response, 200, { role: session.role, displayName: session.displayName });
+  }
+  if (pathname === '/api/auth/logout' && request.method === 'POST') {
+    writeSessionCookie(response, '', 0);
+    response.writeHead(204, { 'Cache-Control': 'no-store' });
+    return response.end();
+  }
+
+  if (pathname === '/api/ministry/trusted-devices/status') {
+    if (request.method !== 'GET') return sendJson(response, 405, { error: 'طريقة الطلب غير مدعومة.' });
+    const session = await requireRoleSession(request, response, 'ministry');
+    return session ? handleTrustedDeviceStatus(request, response, session) : undefined;
+  }
+  if (pathname === '/api/ministry/trusted-devices/enroll') {
+    if (request.method !== 'POST') return sendJson(response, 405, { error: 'طريقة الطلب غير مدعومة.' });
+    const session = await requireRoleSession(request, response, 'ministry');
+    return session ? handleTrustedDeviceEnrollment(request, response, session) : undefined;
+  }
+  if (pathname === '/api/ministry/credentials/change/start') {
+    if (request.method !== 'POST') return sendJson(response, 405, { error: 'طريقة الطلب غير مدعومة.' });
+    const session = await requireRoleSession(request, response, 'ministry');
+    return session ? handleCredentialChangeStart(request, response, session) : undefined;
+  }
+  if (pathname === '/api/ministry/credentials/change/status') {
+    if (request.method !== 'GET') return sendJson(response, 405, { error: 'طريقة الطلب غير مدعومة.' });
+    return handleCredentialChangeStatus(request, response);
+  }
+  if (pathname === '/api/ministry/credentials/change/cancel') {
+    if (request.method !== 'POST') return sendJson(response, 405, { error: 'طريقة الطلب غير مدعومة.' });
+    return handleCredentialChangeCancel(request, response);
+  }
+  if (pathname === '/api/ministry/credentials/change/confirm') {
+    if (request.method !== 'POST') return sendJson(response, 405, { error: 'طريقة الطلب غير مدعومة.' });
+    return handleCredentialChangeConfirm(request, response);
+  }
+
+  const requiredRole = protectedApiRoles.find(([prefix]) => pathname.startsWith(prefix));
+  if (requiredRole) {
+    const session = await getAuthenticatedSession(request);
+    if (!session) return sendJson(response, 401, { error: 'يلزم تسجيل الدخول للوصول إلى هذه البيانات.' });
+    if (session.role !== requiredRole[1]) return sendJson(response, 403, { error: 'ليس لديك صلاحية الوصول إلى بيانات هذا النطاق.' });
+    return sendJson(response, 503, { error: 'خدمة البيانات غير متاحة حتى ربط قاعدة البيانات المركزية.' });
   }
 
   const routes = new Set(['/api/ai/essay-grade', '/api/ai/tutor', '/api/ai/schedule']);
@@ -145,7 +730,8 @@ async function handleApi(request, response, pathname) {
     return sendJson(response, 404, { error: 'المسار المطلوب غير موجود.' });
   }
   const session = await getAuthenticatedSession(request);
-  if (!session) return sendJson(response, 503, { error: 'هذه الخدمة متوقفة حتى ربط التحقق من الهوية والصلاحيات على الخادم.' });
+  if (!session) return sendJson(response, 401, { error: 'يلزم تسجيل الدخول لاستخدام هذه الخدمة.' });
+  if (session.role !== 'student') return sendJson(response, 403, { error: 'هذه الخدمة التعليمية متاحة لحسابات الطلاب فقط.' });
 
   try {
     const body = await readJson(request);
@@ -224,13 +810,43 @@ async function serveStatic(request, response, pathname) {
   }
 }
 
-const server = createServer(async (request, response) => {
+async function handleRequest(request, response) {
   let pathname;
-  try { pathname = new URL(request.url, 'http://localhost').pathname; }
+  let decodedPathname;
+  try {
+    pathname = new URL(request.url, 'http://localhost').pathname;
+    decodedPathname = decodeURIComponent(pathname);
+  }
   catch { return sendJson(response, 400, { error: 'عنوان الطلب غير صالح.' }); }
   if (pathname.startsWith('/api/')) return handleApi(request, response, pathname);
   if (request.method !== 'GET' && request.method !== 'HEAD') return sendJson(response, 405, { error: 'طريقة الطلب غير مدعومة.' });
+  const normalizedPath = decodedPathname.length > 1 ? decodedPathname.replace(/\/+$/, '') : decodedPathname;
+  const portal = portalRoutes.get(normalizedPath);
+  if (portal) {
+    const session = await getAuthenticatedSession(request);
+    if (!session) {
+      response.writeHead(302, { Location: '/', 'Cache-Control': 'no-store' });
+      return response.end();
+    }
+    if (session.role !== portal.role) {
+      return sendJson(response, 403, { error: 'ليس لديك صلاحية فتح هذه البوابة.' });
+    }
+    return serveStatic(request, response, portal.file);
+  }
+  if (/^\/portals\/[^/]+\/index\.html$/i.test(decodedPathname)) {
+    return sendJson(response, 404, { error: 'الصفحة غير موجودة.' });
+  }
   return serveStatic(request, response, pathname);
+}
+
+const server = createServer((request, response) => {
+  handleRequest(request, response).catch(error => {
+    console.error('Request processing failed:', error.code || error.name);
+    if (response.headersSent) return response.destroy();
+    return sendJson(response, error.status || 500, {
+      error: error.status ? error.message : 'حدث خطأ داخلي. حاول لاحقاً.',
+    });
+  });
 });
 
 server.listen(port, () => console.log(`EGY Nexus listening on http://localhost:${port}`));

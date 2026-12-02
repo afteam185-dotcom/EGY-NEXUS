@@ -32,6 +32,18 @@ test('stores unbounded custom hierarchy and combines shared and track subjects',
   assert.ok(specialty);
 });
 
+test('keeps lesson names as strings and migrates older preview seed data', () => {
+  const storage = new MemoryStorage();
+  const store = new AcademicTreeStore(storage);
+  const tree = store.getTree();
+  const lesson = tree.grades[1].terms[0].tracks[1].subjects[0].units[0].lessons[0];
+  assert.equal(lesson.name, 'مفهوم الدالة');
+
+  lesson.name = { id: 'legacy-id', name: 'اسم درس قديم' };
+  storage.setItem('egy-nexus-academic-tree-v1', JSON.stringify(tree));
+  assert.equal(store.getItem(lesson.id).name, 'اسم درس قديم');
+});
+
 test('supports renaming and confirmation data for cascading deletion', () => {
   const store = createStore();
   const grade = store.addGrade('صف قابل للحذف').grades.at(-1);
@@ -46,6 +58,7 @@ test('supports renaming and confirmation data for cascading deletion', () => {
 
   store.updateName(lesson.id, 'درس بعنوان حر');
   assert.equal(store.getItem(lesson.id).name, 'درس بعنوان حر');
+  assert.equal(store.previewDelete(subject.id).descendants, 2);
   assert.equal(store.previewDelete(grade.id).descendants, 4);
   assert.equal(store.deleteItem(grade.id).descendants, 4);
   assert.equal(store.getItem(grade.id), null);

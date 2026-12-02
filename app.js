@@ -18,12 +18,6 @@ const pages = {
   enroll: 'إضافة الطلاب',
 };
 
-const lessonRows = [
-  ['◈', 'الحضارة المصرية القديمة', 'تاريخ · الصف الثاني الثانوي', 'ابدأ الدرس'],
-  ['∑', 'الدوال والمتباينات', 'رياضيات · الصف الثاني الثانوي', 'تابع التعلّم'],
-  ['⌬', 'قوانين الحركة', 'فيزياء · الصف الثاني الثانوي', 'ابدأ الدرس'],
-];
-
 function dashboard() {
   const days = [['س', '29'], ['ح', '30'], ['ن', '1'], ['ث', '2'], ['ر', '3'], ['خ', '4'], ['ج', '5']];
   const today = new Intl.DateTimeFormat('ar-EG-u-nu-latn', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }).format(new Date());
@@ -37,7 +31,7 @@ function dashboard() {
     </div>
     ${renderStudentCurriculum()}
     <div class="section-heading"><h2>مسارك اليوم</h2><button class="text-button" data-navigate="bank">عرض جميع الدروس ←</button></div>
-    <div class="dashboard-grid"><section class="panel"><h3>تابع من حيث توقفت</h3><div class="lesson-list">${lessonRows.map(([icon,title,sub,action]) => `<div class="lesson-row"><span class="lesson-mark">${icon}</span><span><strong>${title}</strong><small>${sub}</small></span><button data-navigate="bank">${action}</button></div>`).join('')}</div></section>
+    <div class="dashboard-grid"><section class="panel"><h3>دروس مقرراتك</h3><div class="lesson-list">${renderStudentLessonRows()}</div></section>
     <section class="panel"><h3>جدولك الدراسي</h3><div class="week-strip">${days.map(([day,date],i) => `<span class="week-day ${i===3?'today':''}">${day}<b>${date}</b></span>`).join('')}</div><div class="schedule-event"><b>مراجعة: قوانين الحركة</b><small>10:30 ص　·　فيزياء</small></div><div class="schedule-event"><b>حل تدريب: الدوال</b><small>12:00 م　·　رياضيات</small></div><button class="text-button" data-navigate="schedule">نظّم جدولك الذكي ←</button></section></div>
     <div class="section-heading"><h2>اكتشف أدواتك</h2><span class="date-chip">مساحة استكشافية</span></div>
     <div class="feature-grid"><article class="feature-card"><span class="stat-icon">𓂀</span><h3>تاريخ بلدك</h3><p>حكايات مصر عبر العصور، في تجربة تفاعلية تجعلك أقرب إلى جذورك.</p></article><article class="feature-card"><span class="stat-icon">⌘</span><h3>مختبر الأكواد</h3><p>جرّب أفكارك البرمجية وتعلّم أساسيات JavaScript وPython.</p></article><article class="feature-card"><span class="stat-icon">✳</span><h3>اسأل وتعلّم</h3><p>مساحة آمنة لأسئلتك التعليمية، بإرشاد يناسب رحلتك.</p></article></div>
@@ -168,7 +162,7 @@ function enrollmentSelectors(context) {
     <label>الصف الدراسي<select class="field" id="enrollGrade" name="gradeId" required>${curriculumOption('', 'اختر الصف', !grade)}${tree.grades.map(item => curriculumOption(item.id, item.name, item.id === grade?.id)).join('')}</select></label>
     <label>الفصل الدراسي<select class="field" id="enrollTerm" name="termId" required ${grade ? '' : 'disabled'}>${curriculumOption('', 'اختر الفصل', !term)}${(grade?.terms || []).map(item => curriculumOption(item.id, item.name, item.id === term?.id)).join('')}</select></label>
     <label>المسار / التفريع<select class="field" id="enrollTrack" name="trackId" ${term?.tracks.length ? 'required' : 'disabled'}>${curriculumOption('', term?.tracks.length ? 'اختر المسار' : 'لا يوجد مسار', !track)}${(term?.tracks || []).map(item => curriculumOption(item.id, item.name, item.id === track?.id)).join('')}</select></label>
-    <label>اللغة الأجنبية<select class="field" name="language"><option>الإنجليزية</option><option>الفرنسية</option><option>الألمانية</option></select></label>
+    <label>اللغة الأجنبية<select class="field" name="language">${['الإنجليزية', 'الفرنسية', 'الألمانية'].map(language => `<option ${language === (saved.language || 'الإنجليزية') ? 'selected' : ''}>${language}</option>`).join('')}</select></label>
     <label>اسم الطالب<input class="field" name="studentName" required maxlength="100" placeholder="الاسم الكامل"></label>
   </div>`;
 }
@@ -203,20 +197,51 @@ function studentCurriculumSubjects(subjects, groupName) {
 
 function renderStudentCurriculum() {
   try {
-    const tree = academicTreeStore.getTree();
-    const saved = readEnrollmentFilters();
-    const grade = tree.grades.find(item => item.id === saved.gradeId) || tree.grades[0];
-    const term = grade?.terms.find(item => item.id === saved.termId) || grade?.terms[0];
-    const track = term?.tracks.find(item => item.id === saved.trackId) || term?.tracks[0];
-    if (!grade || !term) return '';
-    const curriculum = academicTreeStore.getStudentCurriculum(grade.id, term.id, track?.id);
-    return `<section class="student-curriculum"><div class="section-heading"><div><h2>مقرراتك حسب الشجرة الأكاديمية</h2><p>${escapeHtml(grade.name)} · ${escapeHtml(term.name)}${track ? ` · ${escapeHtml(track.name)}` : ''}</p></div><button class="text-button" data-navigate="enroll">اختيار مسار الطالب ←</button></div>
+    const selection = currentStudentCurriculum();
+    if (!selection) return '';
+    const { grade, term, track, curriculum } = selection;
+    const missingTrack = term.tracks.length > 0 && !track;
+    return `<section class="student-curriculum"><div class="section-heading"><div><h2>مقرراتك حسب الشجرة الأكاديمية</h2><p>${escapeHtml(grade.name)} · ${escapeHtml(term.name)}${track ? ` · ${escapeHtml(track.name)}` : missingTrack ? ' · اختر مسارك' : ''}</p></div><button class="text-button" data-navigate="enroll">اختيار مسار الطالب ←</button></div>
       <section class="tree-group student-course-group"><h3>المواد المشتركة</h3>${studentCurriculumSubjects(curriculum.sharedSubjects, 'المواد المشتركة')}</section>
       ${track ? `<section class="tree-group student-course-group"><h3>المواد التخصصية · ${escapeHtml(track.name)}</h3>${studentCurriculumSubjects(curriculum.trackSubjects, 'مواد المسار')}</section>` : ''}
+      ${missingTrack ? '<div class="warning-callout">اختر المسار في بيانات التسجيل لعرض مواده التخصصية.</div>' : ''}
       <div class="warning-callout">المقررات المعروضة معاينة من الشجرة المحفوظة في هذا المتصفح. ربط حساب الطالب الحقيقي ونقاط الضعف يحتاج API وقاعدة بيانات.</div></section>`;
   } catch (error) {
     console.error('تعذّر تحميل مقررات الطالب:', error);
     return `<div class="warning-callout">${escapeHtml(error.message)}</div>`;
+  }
+}
+
+function currentStudentCurriculum() {
+  const tree = academicTreeStore.getTree();
+  const saved = readEnrollmentFilters();
+  const grade = tree.grades.find(item => item.id === saved.gradeId) || tree.grades[0];
+  const term = grade?.terms.find(item => item.id === saved.termId) || grade?.terms[0];
+  const track = saved.trackId
+    ? term?.tracks.find(item => item.id === saved.trackId)
+    : term?.tracks[0];
+  if (!grade || !term) return null;
+  return {
+    grade,
+    term,
+    track,
+    curriculum: academicTreeStore.getStudentCurriculum(grade.id, term.id, track?.id),
+  };
+}
+
+function renderStudentLessonRows() {
+  try {
+    const selection = currentStudentCurriculum();
+    if (!selection) return '<p class="tree-empty">أضف صفاً وفصلاً ومواداً في الشجرة لعرض الدروس.</p>';
+    const subjects = [...selection.curriculum.sharedSubjects, ...selection.curriculum.trackSubjects];
+    const lessons = subjects.flatMap(subject => subject.units.flatMap(unit => unit.lessons.map(lesson => ({
+      subject: subject.name, unit: unit.name, lesson: lesson.name,
+    })))).slice(0, 5);
+    if (!lessons.length) return '<p class="tree-empty">لا توجد دروس مضافة لهذه المقررات بعد.</p>';
+    return lessons.map((item, index) => `<div class="lesson-row"><span class="lesson-mark">${index % 2 ? '∑' : '◈'}</span><span><strong>${escapeHtml(item.lesson)}</strong><small>${escapeHtml(item.subject)} · ${escapeHtml(item.unit)}</small></span><button data-navigate="bank">بنك الأسئلة</button></div>`).join('');
+  } catch (error) {
+    console.error('تعذّر تحميل قائمة الدروس:', error);
+    return `<p class="tree-empty">${escapeHtml(error.message)}</p>`;
   }
 }
 
@@ -289,7 +314,7 @@ function beginTreeDelete(id) {
   const label = treeKindLabels[item.kind] || 'العنصر';
   treeDeleteId = id;
   document.querySelector('#treeDeleteMessage').textContent = item.descendants
-    ? `هل تريد حذف "${item.name}" وكل ما يتبعه؟ سيُحذف ${item.descendants} عنصر متداخل من الشجرة.`
+    ? `هل تريد حذف "${item.name}" وكل ما يتبعه؟ سيُحذف ${item.descendants} عنصر متداخل من الشجرة. لا يمكن التراجع عن هذا الإجراء.`
     : `هل تريد حذف "${item.name}"؟ لا يمكن التراجع عن هذا الإجراء.`;
   document.querySelector('#treeDeleteDialog').setAttribute('aria-label', `تأكيد حذف ${label}`);
   document.querySelector('#treeDeleteDialog').showModal();
